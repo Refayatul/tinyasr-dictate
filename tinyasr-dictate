@@ -1,0 +1,597 @@
+#!/usr/bin/env bash
+set -u
+
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tinyasr-dictate"
+CONFIG_FILE="$CONFIG_DIR/config"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+
+# Defaults (overridable via ~/.config/tinyasr-dictate/config or positional args)
+MODEL="en-es-it-pt"
+LANGUAGE="en"
+OUTPUT_MODE="auto" # auto | type | paste
+KEY_DELAY="2"
+KEY_HOLD="2"
+PASTE_DELAY="0.1"
+LOG_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/tinyasr-dictate.log"
+PID_FILE="$RUNTIME_DIR/tinyasr-dictate.pid"
+WAV_FILE="$RUNTIME_DIR/tinyasr-dictate.wav"
+LOCK_FILE="$RUNTIME_DIR/tinyasr-dictate.lock"
+TINYASR_BIN=""
+
+trim_outer_quotes() {
+    local val="$1"
+    if [[ "$val" =~ ^\"(.*)\"$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    fi
+    printf '%s' "$val"
+}
+
+load_config() {
+    [[ -f "$CONFIG_FILE" ]] || return 0
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        # Strip leading/trailing whitespace
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"
+        val="${line#*=}"
+        key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="$(trim_outer_quotes "$val")"
+        case "$key" in
+            MODEL) MODEL="$val" ;;
+            LANGUAGE) LANGUAGE="$val" ;;
+            OUTPUT_MODE) OUTPUT_MODE="$val" ;;
+            KEY_DELAY) KEY_DELAY="$val" ;;
+            KEY_HOLD) KEY_HOLD="$val" ;;
+            PASTE_DELAY) PASTE_DELAY="$val" ;;
+            LOG_FILE) LOG_FILE="$val" ;;
+            PID_FILE) PID_FILE="$val" ;;
+            WAV_FILE) WAV_FILE="$val" ;;
+            LOCK_FILE) LOCK_FILE="$val" ;;
+            TINYASR_BIN) TINYASR_BIN="$val" ;;
+            YDOTOOL_SOCKET) export YDOTOOL_SOCKET="$val" ;;
+        esac
+    done <"$CONFIG_FILE"
+}
+
+load_config
+
+resolve_tinyasr() {
+    if [[ -n "$TINYASR_BIN" && -x "$TINYASR_BIN" ]]; then
+        printf '%s' "$TINYASR_BIN"
+    elif command -v tinyasr >/dev/null 2>&1; then
+        command -v tinyasr
+    elif [[ -x "$HOME/.local/bin/tinyasr" ]]; then
+        printf '%s' "$HOME/.local/bin/tinyasr"
+    else
+        return 1
+    fi
+}
+
+resolve_ydotool_socket() {
+    if [[ -n "${YDOTOOL_SOCKET:-}" && -S "$YDOTOOL_SOCKET" ]]; then
+        export YDOTOOL_SOCKET
+        return 0
+    fi
+    local uid_sock="/run/user/$(id -u)/.ydotool_socket"
+    if [[ -S "$uid_sock" ]]; then
+        export YDOTOOL_SOCKET="$uid_sock"
+        return 0
+    elif [[ -S "/tmp/.ydotool_socket" ]]; then
+        export YDOTOOL_SOCKET="/tmp/.ydotool_socket"
+        return 0
+    fi
+    export YDOTOOL_SOCKET="${YDOTOOL_SOCKET:-$uid_sock}"
+    return 1
+}
+
+detect_session() {
+    if [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] || [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+        printf 'wayland'
+    elif [[ "${XDG_SESSION_TYPE:-}" == "x11" ]] || [[ -n "${DISPLAY:-}" ]]; then
+        printf 'x11'
+    else
+        printf 'unknown'
+    fi
+}
+
+detect_ydotool_mode() {
+    local help_out
+    help_out="$(ydotool key --help 2>&1 || true)"
+    if [[ "$help_out" == *"<keycode>:<pressed>"* ]] || [[ "$help_out" == *"raw keycodes"* ]]; then
+        printf 'v1'
+    else
+        printf 'v0'
+    fi
+}
+
+detect_x11_clipboard() {
+    if command -v xclip >/dev/null 2>&1; then
+        printf 'xclip'
+    elif command -v xsel >/dev/null 2>&1; then
+        printf 'xsel'
+    else
+        return 1
+    fi
+}
+
+ensure_log_dir() {
+    local dir
+    dir="$(dirname "$LOG_FILE")"
+    mkdir -p "$dir" 2>/dev/null || LOG_FILE="/tmp/tinyasr-dictate.log"
+}
+
+log_msg() {
+    ensure_log_dir
+    printf '[%s] %s\n' "$(date -Is)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+notify() {
+    command -v notify-send >/dev/null 2>&1 || return 0
+    notify-send -a "tinyasr-dictate" "$@" 2>>"$LOG_FILE" || true
+}
+
+is_pw_record() {
+    local pid="$1"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ -r "/proc/$pid/comm" ]] && [[ "$(<"/proc/$pid/comm")" == "pw-record" ]]
+}
+
+is_ascii() {
+    local s="$1"
+    local old_lc="${LC_ALL-}"
+    local had_lc=0
+    [[ ${LC_ALL+x} ]] && had_lc=1
+    LC_ALL=C
+    local rc=0
+    [[ "$s" != *[![:print:][:space:]]* ]] || rc=1
+    if [[ "$had_lc" -eq 1 ]]; then
+        LC_ALL="$old_lc"
+    else
+        unset LC_ALL
+    fi
+    return "$rc"
+}
+
+copy_to_clipboard() {
+    local text="$1"
+    local session="$2"
+    if [[ "$session" == "wayland" ]]; then
+        if ! command -v wl-copy >/dev/null 2>&1; then
+            log_msg "ERROR: wl-copy not found"
+            return 1
+        fi
+        printf '%s' "$text" | wl-copy 2>>"$LOG_FILE"
+    elif [[ "$session" == "x11" ]]; then
+        local clip
+        clip="$(detect_x11_clipboard)" || {
+            log_msg "ERROR: neither xclip nor xsel found"
+            return 1
+        }
+        if [[ "$clip" == "xclip" ]]; then
+            printf '%s' "$text" | xclip -selection clipboard 2>>"$LOG_FILE"
+        else
+            printf '%s' "$text" | xsel --clipboard --input 2>>"$LOG_FILE"
+        fi
+    else
+        log_msg "ERROR: unsupported session type for clipboard: $session"
+        return 1
+    fi
+}
+
+paste_clipboard() {
+    local session="$1"
+    if [[ "$session" == "wayland" ]]; then
+        command -v ydotool >/dev/null 2>&1 || {
+            log_msg "ERROR: ydotool not found"
+            return 1
+        }
+        resolve_ydotool_socket || log_msg "WARN: ydotool socket not found at $YDOTOOL_SOCKET"
+        local mode
+        mode="$(detect_ydotool_mode)"
+        if [[ "$mode" == "v1" ]]; then
+            ydotool key 29:1 47:1 47:0 29:0 2>>"$LOG_FILE"
+        else
+            log_msg "WARN: detected older ydotool 0.1.x syntax; using ctrl+v"
+            ydotool key ctrl+v 2>>"$LOG_FILE"
+        fi
+    elif [[ "$session" == "x11" ]]; then
+        command -v xdotool >/dev/null 2>&1 || {
+            log_msg "ERROR: xdotool not found"
+            return 1
+        }
+        xdotool key --clearmodifiers ctrl+v 2>>"$LOG_FILE"
+    else
+        log_msg "ERROR: unsupported session type for paste: $session"
+        return 1
+    fi
+}
+
+normalize_ascii_punct() {
+    local text="$1"
+    local apos="'"
+    local quot='"'
+    text="${text//…/...}"
+    text="${text//’/$apos}"
+    text="${text//‘/$apos}"
+    text="${text//“/$quot}"
+    text="${text//”/$quot}"
+    printf '%s' "$text"
+}
+
+type_text_directly() {
+    local text="$1"
+    local session="$2"
+    text="$(normalize_ascii_punct "$text")"
+    if [[ "$session" == "wayland" ]]; then
+        command -v ydotool >/dev/null 2>&1 || {
+            log_msg "ERROR: ydotool not found"
+            return 1
+        }
+        resolve_ydotool_socket || log_msg "WARN: ydotool socket not found at $YDOTOOL_SOCKET"
+        local mode
+        mode="$(detect_ydotool_mode)"
+        if [[ "$mode" == "v1" ]]; then
+            printf '%s' "$text" | ydotool type --key-delay="$KEY_DELAY" --key-hold="$KEY_HOLD" --file - 2>>"$LOG_FILE"
+        else
+            log_msg "WARN: ydotool 0.1.x detected; falling back from direct type to clipboard paste"
+            return 2
+        fi
+    elif [[ "$session" == "x11" ]]; then
+        command -v xdotool >/dev/null 2>&1 || {
+            log_msg "ERROR: xdotool not found"
+            return 1
+        }
+        xdotool type --clearmodifiers --delay "$KEY_DELAY" -- "$text" 2>>"$LOG_FILE"
+    else
+        log_msg "ERROR: unsupported session type for typing: $session"
+        return 1
+    fi
+}
+
+print_usage() {
+    cat <<'EOF'
+Usage:
+  tinyasr-dictate [MODEL] [LANG]    Toggle offline voice dictation
+  tinyasr-dictate --diagnose        Check dependencies, audio, permissions, and models
+  tinyasr-dictate --status          Alias for --diagnose
+  tinyasr-dictate --help            Show this help
+
+Examples:
+  tinyasr-dictate                   Use MODEL / LANGUAGE from config (default: en-es-it-pt en)
+  tinyasr-dictate en-es-it-pt en    Toggle English dictation
+  tinyasr-dictate bn                Toggle Bengali dictation (auto-uses clipboard paste)
+
+Config file:
+  ${XDG_CONFIG_HOME:-$HOME/.config}/tinyasr-dictate/config
+  Supported keys: MODEL, LANGUAGE, OUTPUT_MODE (auto|type|paste),
+                  KEY_DELAY, KEY_HOLD, PASTE_DELAY, LOG_FILE,
+                  PID_FILE, WAV_FILE, LOCK_FILE, TINYASR_BIN, YDOTOOL_SOCKET
+EOF
+}
+
+run_diagnose() {
+    local session tinyasr_path distro ymode clip_tool
+    session="$(detect_session)"
+    distro="unknown"
+    if [[ -r /etc/os-release ]]; then
+        distro="$(awk -F= '/^PRETTY_NAME=/{gsub(/^"|"$/,"",$2); print $2}' /etc/os-release)"
+    fi
+
+    printf '=== tinyasr-dictate diagnose ===\n'
+    printf 'Distro       : %s\n' "$distro"
+    printf 'Session      : %s (XDG_SESSION_TYPE=%s WAYLAND_DISPLAY=%s DISPLAY=%s)\n' \
+        "$session" "${XDG_SESSION_TYPE:-unset}" "${WAYLAND_DISPLAY:-unset}" "${DISPLAY:-unset}"
+    printf 'Config file  : %s (%s)\n' "$CONFIG_FILE" "$([[ -f "$CONFIG_FILE" ]] && echo found || echo "not present; using defaults")"
+    printf 'Effective    : MODEL=%s LANGUAGE=%s OUTPUT_MODE=%s\n' "$MODEL" "${LANGUAGE:-<none>}" "$OUTPUT_MODE"
+    printf 'Paths        : PID=%s WAV=%s LOG=%s\n' "$PID_FILE" "$WAV_FILE" "$LOG_FILE"
+
+    if [[ -f "$PID_FILE" ]]; then
+        local pid
+        pid="$(<"$PID_FILE")"
+        if is_pw_record "$pid"; then
+            printf 'Recorder     : ACTIVE (pw-record PID %s)\n' "$pid"
+        else
+            printf 'Recorder     : STALE PID file (PID=%s)\n' "$pid"
+        fi
+    else
+        printf 'Recorder     : idle\n'
+    fi
+
+    printf '\n--- Core Dependencies ---\n'
+    for cmd in pw-record flock notify-send; do
+        if command -v "$cmd" >/dev/null 2>&1; then
+            printf '  [ok]   %-12s %s\n' "$cmd" "$(command -v "$cmd")"
+        else
+            if [[ "$cmd" == "notify-send" ]]; then
+                printf '  [opt]  %-12s missing (desktop notifications disabled)\n' "$cmd"
+            else
+                printf '  [miss] %-12s NOT FOUND\n' "$cmd"
+            fi
+        fi
+    done
+
+    if tinyasr_path="$(resolve_tinyasr)"; then
+        printf '  [ok]   %-12s %s\n' "tinyasr" "$tinyasr_path"
+        if command -v uv >/dev/null 2>&1; then
+            local tv
+            tv="$(uv tool list 2>/dev/null | awk '/^tinyasr /{print $2; exit}')"
+            [[ -n "$tv" ]] && printf '         version      %s\n' "$tv"
+        fi
+    else
+        printf '  [miss] %-12s NOT FOUND\n' "tinyasr"
+    fi
+
+    printf '\n--- Backend Tools (%s) ---\n' "$session"
+    if [[ "$session" == "wayland" ]]; then
+        if command -v wl-copy >/dev/null 2>&1; then
+            printf '  [ok]   %-12s %s\n' "wl-copy" "$(command -v wl-copy)"
+        else
+            printf '  [miss] %-12s NOT FOUND (install wl-clipboard)\n' "wl-copy"
+        fi
+        if command -v ydotool >/dev/null 2>&1; then
+            ymode="$(detect_ydotool_mode)"
+            printf '  [ok]   %-12s %s (syntax: %s)\n' "ydotool" "$(command -v ydotool)" "$ymode"
+            if resolve_ydotool_socket; then
+                printf '  [ok]   %-12s %s\n' "socket" "$YDOTOOL_SOCKET"
+            else
+                printf '  [warn] %-12s missing (checked %s and /tmp/.ydotool_socket)\n' "socket" "$YDOTOOL_SOCKET"
+            fi
+        else
+            printf '  [miss] %-12s NOT FOUND (install ydotool)\n' "ydotool"
+        fi
+
+        printf '\n--- Wayland /dev/uinput & ydotool Service ---\n'
+        if [[ -e /dev/uinput ]]; then
+            printf '  node         : %s\n' "$(ls -l /dev/uinput 2>&1)"
+            if [[ -w /dev/uinput ]]; then
+                printf '  [ok]   /dev/uinput is writable by %s\n' "$(id -un)"
+            else
+                printf '  [warn] /dev/uinput is NOT writable by %s\n' "$(id -un)"
+            fi
+            if command -v getfacl >/dev/null 2>&1; then
+                printf '  ACL          : %s\n' "$(getfacl -cp /dev/uinput 2>/dev/null | tr '\n' ' ')"
+            fi
+        else
+            printf '  [warn] /dev/uinput does not exist (try loading kernel module: sudo modprobe uinput)\n'
+        fi
+        printf '  groups       : %s\n' "$(id -nG)"
+        if command -v systemctl >/dev/null 2>&1; then
+            local u_state s_state
+            u_state="$(systemctl --user is-active ydotool.service 2>/dev/null)" || u_state="${u_state:-unavailable}"
+            s_state="$(systemctl is-active ydotool.service 2>/dev/null)" || s_state="${s_state:-unavailable}"
+            printf '  ydotool user : %s\n' "$u_state"
+            printf '  ydotool sys  : %s\n' "$s_state"
+        fi
+    elif [[ "$session" == "x11" ]]; then
+        if clip_tool="$(detect_x11_clipboard)"; then
+            printf '  [ok]   %-12s %s\n' "$clip_tool" "$(command -v "$clip_tool")"
+        else
+            printf '  [miss] %-12s NOT FOUND (install xclip or xsel)\n' "clipboard"
+        fi
+        if command -v xdotool >/dev/null 2>&1; then
+            printf '  [ok]   %-12s %s\n' "xdotool" "$(command -v xdotool)"
+        else
+            printf '  [miss] %-12s NOT FOUND (install xdotool)\n' "xdotool"
+        fi
+    else
+        printf '  [warn] Could not detect Wayland or X11 session.\n'
+    fi
+
+    printf '\n--- Audio Source ---\n'
+    if command -v wpctl >/dev/null 2>&1; then
+        printf '  default mic  : %s\n' "$(wpctl get-volume @DEFAULT_AUDIO_SOURCE@ 2>&1 || echo unknown)"
+    elif command -v pactl >/dev/null 2>&1; then
+        printf '  default mic  : %s\n' "$(pactl get-default-source 2>&1 || echo unknown)"
+    else
+        printf '  default mic  : (wpctl/pactl not found)\n'
+    fi
+
+    printf '\n--- Cached tinyasr Models ---\n'
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/tinyasr"
+    if [[ -d "$cache_dir" ]]; then
+        printf '  cache dir    : %s\n' "$cache_dir"
+        ls -lh "$cache_dir" 2>/dev/null | sed 's/^/  /'
+    else
+        printf '  [warn] cache dir not found: %s\n' "$cache_dir"
+    fi
+}
+
+# Parse CLI flags / optional positional args: [MODEL] [LANG]
+if [[ $# -ge 1 ]]; then
+    case "$1" in
+        -h|--help)
+            print_usage
+            exit 0
+            ;;
+        --status|--diagnose)
+            run_diagnose
+            exit 0
+            ;;
+        --*)
+            printf 'Unknown option: %s\n' "$1" >&2
+            print_usage >&2
+            exit 2
+            ;;
+        *)
+            MODEL="$1"
+            if [[ $# -ge 2 ]]; then
+                LANGUAGE="$2"
+            else
+                LANGUAGE=""
+            fi
+            ;;
+    esac
+fi
+
+if [[ "$OUTPUT_MODE" != "auto" && "$OUTPUT_MODE" != "type" && "$OUTPUT_MODE" != "paste" ]]; then
+    log_msg "WARN: invalid OUTPUT_MODE='$OUTPUT_MODE'; defaulting to auto"
+    OUTPUT_MODE="auto"
+fi
+
+if ! command -v pw-record >/dev/null 2>&1; then
+    log_msg "ERROR: pw-record not found (install pipewire / pipewire-bin / pipewire-utils)"
+    notify -u critical "pw-record not found. See $LOG_FILE"
+    exit 1
+fi
+
+TINYASR="$(resolve_tinyasr || true)"
+if [[ -z "$TINYASR" ]]; then
+    log_msg "ERROR: tinyasr binary not found"
+    notify -u critical "tinyasr not found. See $LOG_FILE"
+    exit 1
+fi
+
+if ! command -v flock >/dev/null 2>&1; then
+    log_msg "ERROR: flock not found (install util-linux)"
+    notify -u critical "flock not found. See $LOG_FILE"
+    exit 1
+fi
+
+ensure_log_dir
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    log_msg "INFO: ignoring trigger while previous toggle/transcription is still running"
+    notify -t 1500 "Still transcribing..."
+    exit 0
+fi
+
+if [[ -f "$PID_FILE" ]]; then
+    PID="$(<"$PID_FILE")"
+    if is_pw_record "$PID"; then
+        if ! kill -INT "$PID" 2>>"$LOG_FILE"; then
+            log_msg "ERROR: failed to send SIGINT to PID $PID"
+        fi
+        for _ in $(seq 1 40); do
+            kill -0 "$PID" 2>/dev/null || break
+            sleep 0.05
+        done
+        if kill -0 "$PID" 2>/dev/null; then
+            log_msg "WARN: pw-record (PID $PID) did not exit after SIGINT (2s); sending SIGTERM"
+            kill -TERM "$PID" 2>>"$LOG_FILE" || true
+            for _ in $(seq 1 10); do
+                kill -0 "$PID" 2>/dev/null || break
+                sleep 0.05
+            done
+        fi
+        rm -f "$PID_FILE"
+
+        WAV_SIZE=0
+        [[ -f "$WAV_FILE" ]] && WAV_SIZE="$(stat -c%s "$WAV_FILE" 2>/dev/null || echo 0)"
+        if [[ "$WAV_SIZE" -eq 0 ]]; then
+            log_msg "ERROR: recorded audio file missing or empty: $WAV_FILE (size=$WAV_SIZE)"
+            notify -u critical "Recording failed. See $LOG_FILE"
+            rm -f "$WAV_FILE"
+            exit 1
+        fi
+        if [[ "$WAV_SIZE" -le 44 ]]; then
+            log_msg "INFO: header-only recording ($WAV_SIZE bytes); skipping transcription"
+            rm -f "$WAV_FILE"
+            notify -t 1500 "No speech detected."
+            exit 0
+        fi
+
+        WORK_WAV="$(mktemp "${RUNTIME_DIR}/tinyasr-dictate-work.XXXXXX.wav")"
+        ERR_TMP="$(mktemp "${RUNTIME_DIR}/tinyasr-dictate-err.XXXXXX")"
+        trap 'rm -f "$WORK_WAV" "$ERR_TMP"' EXIT
+        mv -f "$WAV_FILE" "$WORK_WAV"
+
+        notify -t 2000 "Transcribing..."
+
+        CMD=("$TINYASR" transcribe --model "$MODEL")
+        [[ -n "$LANGUAGE" ]] && CMD+=(--language "$LANGUAGE")
+        CMD+=(--offline "$WORK_WAV")
+
+        if TEXT="$("${CMD[@]}" 2>"$ERR_TMP")"; then
+            STATUS=0
+        else
+            STATUS=$?
+        fi
+        if [[ -s "$ERR_TMP" ]]; then
+            log_msg "tinyasr stderr (exit $STATUS, model=$MODEL, lang=${LANGUAGE:-auto}, wav_bytes=$WAV_SIZE):"
+            cat "$ERR_TMP" >>"$LOG_FILE"
+        fi
+        rm -f "$ERR_TMP" "$WORK_WAV"
+        trap - EXIT
+
+        if [[ "$STATUS" -ne 0 ]]; then
+            notify -u critical "Transcription failed (exit $STATUS). See $LOG_FILE"
+            exit "$STATUS"
+        fi
+
+        TEXT="${TEXT#"${TEXT%%[![:space:]]*}"}"
+        TEXT="${TEXT%"${TEXT##*[![:space:]]}"}"
+
+        if [[ -z "$TEXT" ]]; then
+            notify -t 2000 "No speech detected."
+            exit 0
+        fi
+
+        SESSION="$(detect_session)"
+        EFFECTIVE_MODE="$OUTPUT_MODE"
+        if [[ "$EFFECTIVE_MODE" == "auto" ]]; then
+            if is_ascii "$TEXT"; then
+                EFFECTIVE_MODE="type"
+            else
+                EFFECTIVE_MODE="paste"
+            fi
+        fi
+
+        if [[ "$EFFECTIVE_MODE" == "type" ]]; then
+            type_rc=0
+            type_text_directly "$TEXT" "$SESSION" || type_rc=$?
+            if [[ "$type_rc" -eq 0 ]]; then
+                exit 0
+            elif [[ "$type_rc" -eq 2 ]]; then
+                # ydotool 0.1.x: fall through to clipboard paste
+                EFFECTIVE_MODE="paste"
+            else
+                log_msg "ERROR: direct typing failed; falling back to clipboard"
+                if copy_to_clipboard "$TEXT" "$SESSION"; then
+                    notify -u critical "Direct typing failed (text copied to clipboard). See $LOG_FILE"
+                else
+                    notify -u critical "Output failed. See $LOG_FILE"
+                fi
+                exit 1
+            fi
+        fi
+
+        if ! copy_to_clipboard "$TEXT" "$SESSION"; then
+            notify -u critical "Clipboard copy failed. See $LOG_FILE"
+            exit 1
+        fi
+        sleep "$PASTE_DELAY"
+        if ! paste_clipboard "$SESSION"; then
+            log_msg "ERROR: paste shortcut failed (text is in clipboard)"
+            notify -u critical "Paste failed (text is in clipboard). See $LOG_FILE"
+            exit 1
+        fi
+        exit 0
+    else
+        log_msg "INFO: removing stale PID file ($PID_FILE, PID=$PID)"
+        rm -f "$PID_FILE"
+    fi
+fi
+
+rm -f "$WAV_FILE"
+pw-record --rate 16000 --channels 1 "$WAV_FILE" >>"$LOG_FILE" 2>&1 9>&- &
+REC_PID=$!
+printf '%s\n' "$REC_PID" >"$PID_FILE"
+
+sleep 0.05
+if ! kill -0 "$REC_PID" 2>/dev/null; then
+    rm -f "$PID_FILE" "$WAV_FILE"
+    log_msg "ERROR: pw-record failed to start"
+    notify -u critical "Recording failed to start. See $LOG_FILE"
+    exit 1
+fi
+
+notify -t 2000 "Listening..."
